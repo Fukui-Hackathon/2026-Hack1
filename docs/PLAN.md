@@ -32,12 +32,12 @@
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│                        スマートフォン（Flutter）                    │
+│                  Webブラウザ（TypeScript + React）                 │
 │                                                                   │
 │  ┌──────────┐  ┌──────────────┐  ┌─────────────────────────┐   │
 │  │ 音声入力  │  │ Google Maps  │  │ ナビゲーションエンジン    │   │
-│  │ /テキスト │→│ Directions   │→│ - GPS取得               │   │
-│  │ 入力UI   │  │ API          │  │ - カルマンフィルタ        │   │
+│  │ Web Speech│→│ Directions   │→│ - Geolocation API       │   │
+│  │ API      │  │ API          │  │ - カルマンフィルタ        │   │
 │  └──────────┘  └──────────────┘  │ - Cross-track distance  │   │
 │                                   │ - Dead Reckoning        │   │
 │                                   │ - マップマッチング        │   │
@@ -48,7 +48,7 @@
 │                                   └───────────┬─────────────┘   │
 │                                               │                  │
 │                                   ┌───────────▼─────────────┐   │
-│                                   │ BLE通信マネージャー       │   │
+│                                   │ Web Bluetooth API        │   │
 │                                   └───────────┬─────────────┘   │
 └───────────────────────────────────────────────┼──────────────────┘
                                                 │ BLE (GATT)
@@ -71,20 +71,20 @@
 [ユーザー]
   │ 音声 or テキストで行き先入力
   ▼
-[スマホアプリ]
+[Webアプリ（ブラウザ）]
   │ (1) Google Maps Directions API → ルート（ポリライン）取得
-  │ (2) GPS取得（50ms周期でカルマンフィルタ適用）
-  │ (3) 加速度+コンパスでDead Reckoning補完
+  │ (2) Geolocation API でGPS取得（カルマンフィルタ適用）
+  │ (3) DeviceMotion + DeviceOrientation でDead Reckoning補完
   │ (4) OSM歩道データにマップマッチング
   │ (5) Cross-track distance算出（ルートからのズレ）
   │ (6) ズレ量 → 振動パターン決定
   │ (7) 振動コマンド生成
   ▼
-[BLE GATT Write] ── 100ms周期 ──→ [ESP32]
-                                     │ (8) コマンド解析
-                                     │ (9) PWM値設定
-                                     ▼
-                                   [左モーター] [右モーター]
+[Web Bluetooth GATT Write] ── 100ms周期 ──→ [ESP32]
+                                              │ (8) コマンド解析
+                                              │ (9) PWM値設定
+                                              ▼
+                                            [左モーター] [右モーター]
 ```
 
 ---
@@ -184,16 +184,14 @@ Service: NavStick Vibration Service
 #include <BLEUtils.h>
 #include <BLEServer.h>
 
-// PWMチャンネル設定
 #define LEFT_MOTOR_PIN   25
 #define RIGHT_MOTOR_PIN  27
 #define MOTOR_SLEEP_PIN  13
-#define PWM_FREQ         1000  // 1kHz
-#define PWM_RESOLUTION   8     // 8bit (0-255)
+#define PWM_FREQ         1000
+#define PWM_RESOLUTION   8
 #define PWM_CH_LEFT      0
 #define PWM_CH_RIGHT     1
 
-// BLE UUIDs
 #define SERVICE_UUID        "4e615653-7469-636b-0001-000000000000"
 #define CHAR_VIBRATION_UUID "4e615653-7469-636b-0001-000000000001"
 #define CHAR_STATUS_UUID    "4e615653-7469-636b-0001-000000000002"
@@ -208,14 +206,11 @@ class VibrationCallback : public BLECharacteristicCallbacks {
       uint8_t patternId      = data[2];
 
       if (patternId == 0xFF) {
-        // 停止
         ledcWrite(PWM_CH_LEFT, 0);
         ledcWrite(PWM_CH_RIGHT, 0);
       } else if (patternId == 0x01) {
-        // 到着通知: 長振動x3
         arrivalPattern();
       } else {
-        // 直接制御
         ledcWrite(PWM_CH_LEFT, leftIntensity);
         ledcWrite(PWM_CH_RIGHT, rightIntensity);
       }
@@ -235,7 +230,6 @@ void arrivalPattern() {
 }
 
 void setup() {
-  // PWM設定
   ledcSetup(PWM_CH_LEFT, PWM_FREQ, PWM_RESOLUTION);
   ledcSetup(PWM_CH_RIGHT, PWM_FREQ, PWM_RESOLUTION);
   ledcAttachPin(LEFT_MOTOR_PIN, PWM_CH_LEFT);
@@ -243,7 +237,6 @@ void setup() {
   pinMode(MOTOR_SLEEP_PIN, OUTPUT);
   digitalWrite(MOTOR_SLEEP_PIN, HIGH);
 
-  // BLE初期化
   BLEDevice::init("NavStick");
   BLEServer *pServer = BLEDevice::createServer();
   BLEService *pService = pServer->createService(SERVICE_UUID);
@@ -261,247 +254,330 @@ void setup() {
 }
 
 void loop() {
-  delay(10); // BLEイベント処理はバックグラウンド
+  delay(10);
 }
 ```
 
 ---
 
-### 4.2 Flutterアプリ
+### 4.2 Webアプリ（TypeScript + React）
+
+#### 開発環境
+- Vite + React + TypeScript
+- Node.js 20+
+- 対応ブラウザ: Chrome 56+（Web Bluetooth API必須）
+- HTTPS必須（Geolocation / Web Bluetooth の要件）
 
 #### 使用パッケージ
 
-| パッケージ | バージョン | 用途 |
-|-----------|----------|------|
-| `flutter_blue_plus` | ^1.31.0 | BLE通信 |
-| `google_maps_flutter` | ^2.6.0 | 地図表示 |
-| `geolocator` | ^11.0.0 | GPS取得 |
-| `http` | ^1.2.0 | Directions API呼び出し |
-| `flutter_tts` | ^4.0.0 | 音声読み上げ（TTS） |
-| `speech_to_text` | ^6.6.0 | 音声入力 |
-| `provider` | ^6.1.0 | 状態管理 |
-| `sensors_plus` | ^4.0.0 | 加速度・ジャイロ（Dead Reckoning） |
-| `flutter_compass` | ^0.8.0 | 方位取得 |
-| `google_polyline_algorithm` | ^3.1.0 | ポリラインデコード |
-| `permission_handler` | ^11.3.0 | 権限管理 |
+| パッケージ | 用途 |
+|-----------|------|
+| `react` + `react-dom` | UIフレームワーク |
+| `@googlemaps/js-api-loader` | Google Maps JavaScript API読み込み |
+| `@types/google.maps` | Google Maps型定義 |
+| `@googlemaps/polyline-codec` | ポリラインデコード |
+| `zustand` | 状態管理 |
+| `axios` | HTTP通信（Directions API） |
+| **Web標準API（パッケージ不要）** | |
+| Web Bluetooth API | BLE通信 |
+| Geolocation API | GPS取得 |
+| Web Speech API (`SpeechRecognition`) | 音声入力 |
+| SpeechSynthesis API | 音声読み上げ（TTS） |
+| DeviceMotionEvent / DeviceOrientationEvent | 加速度・方位（Dead Reckoning） |
 
 #### ディレクトリ構成
 
 ```
-lib/
-├── main.dart
-├── app.dart
+src/
+├── main.tsx                           # エントリポイント
+├── App.tsx                            # ルーティング・レイアウト
 │
 ├── config/
-│   ├── constants.dart                 # 閾値・定数定義
-│   └── api_keys.dart                  # APIキー（.gitignore対象）
+│   ├── constants.ts                   # 閾値・定数定義
+│   └── apiKeys.ts                     # APIキー（.gitignore対象）
 │
 ├── models/
-│   ├── route_point.dart               # 緯度経度+メタデータ
-│   ├── navigation_state.dart          # ナビ状態（ズレ量・方向等）
-│   └── vibration_command.dart         # 振動コマンドモデル
+│   ├── routePoint.ts                  # 緯度経度+メタデータ
+│   ├── navigationState.ts             # ナビ状態（ズレ量・方向等）
+│   └── vibrationCommand.ts            # 振動コマンドモデル
 │
 ├── services/
-│   ├── ble_service.dart               # BLE接続・コマンド送信
-│   ├── location_service.dart          # GPS取得+カルマンフィルタ
-│   ├── route_service.dart             # Directions API呼び出し
-│   ├── navigation_engine.dart         # Cross-track distance計算
-│   ├── vibration_pattern_service.dart # ズレ→振動パターン変換
-│   ├── dead_reckoning_service.dart    # 歩数計+コンパス補完
-│   └── map_matching_service.dart      # OSM歩道スナップ
+│   ├── bleService.ts                  # Web Bluetooth 接続・コマンド送信
+│   ├── locationService.ts             # Geolocation API + カルマンフィルタ
+│   ├── routeService.ts                # Directions API呼び出し
+│   ├── navigationEngine.ts            # Cross-track distance計算
+│   ├── vibrationPatternService.ts     # ズレ→振動パターン変換
+│   ├── deadReckoningService.ts        # DeviceMotion+方位で補完
+│   └── mapMatchingService.ts          # OSM歩道スナップ
 │
-├── providers/
-│   ├── navigation_provider.dart       # ナビ状態管理
-│   ├── ble_provider.dart              # BLE接続状態管理
-│   └── destination_provider.dart      # 目的地管理
+├── stores/
+│   ├── navigationStore.ts             # ナビ状態管理（zustand）
+│   ├── bleStore.ts                    # BLE接続状態管理
+│   └── destinationStore.ts            # 目的地管理
 │
-├── screens/
-│   ├── home_screen.dart               # 目的地入力画面
-│   ├── navigation_screen.dart         # ナビ中画面（地図+状態表示）
-│   └── settings_screen.dart           # 設定画面
+├── pages/
+│   ├── HomePage.tsx                   # 目的地入力画面
+│   ├── NavigationPage.tsx             # ナビ中画面（地図+状態表示）
+│   └── SettingsPage.tsx               # 設定画面
 │
-├── widgets/
-│   ├── voice_input_button.dart        # 音声入力ボタン
-│   ├── connection_status.dart         # BLE接続状態表示
-│   ├── deviation_indicator.dart       # ズレ量の視覚表示（デバッグ用）
-│   └── route_map.dart                 # 地図上のルート描画
+├── components/
+│   ├── VoiceInputButton.tsx           # 音声入力ボタン
+│   ├── ConnectionStatus.tsx           # BLE接続状態表示
+│   ├── DeviationIndicator.tsx         # ズレ量の視覚表示（デバッグ用）
+│   └── RouteMap.tsx                   # 地図上のルート描画
 │
 └── utils/
-    ├── geo_math.dart                  # Haversine, Cross-track等
-    ├── kalman_filter.dart             # カルマンフィルタ実装
-    └── polyline_decoder.dart          # Googleポリライン解析
+    ├── geoMath.ts                     # Haversine, Cross-track等
+    ├── kalmanFilter.ts                # カルマンフィルタ実装
+    └── polylineDecoder.ts             # Googleポリライン解析
 ```
 
 #### 主要クラス設計
 
-**NavigationEngine（中核クラス）**
+**BleService（Web Bluetooth API）**
 
-```dart
-class NavigationEngine {
-  final LocationService _locationService;
-  final RouteService _routeService;
-  final VibrationPatternService _vibrationService;
-  final BleService _bleService;
-  final DeadReckoningService _drService;
+```typescript
+const SERVICE_UUID = "4e615653-7469-636b-0001-000000000000";
+const CHAR_VIBRATION_UUID = "4e615653-7469-636b-0001-000000000001";
+const CHAR_STATUS_UUID = "4e615653-7469-636b-0001-000000000002";
 
-  List<LatLng> _routePolyline = [];
-  int _currentSegmentIndex = 0;
-  Timer? _navigationTimer;
+export class BleService {
+  private device: BluetoothDevice | null = null;
+  private vibrationChar: BluetoothRemoteGATTCharacteristic | null = null;
 
-  /// ナビゲーション開始
-  Future<void> startNavigation(String destination) async {
-    // 1. ルート取得
-    _routePolyline = await _routeService.getRoute(
-      origin: await _locationService.getCurrentPosition(),
-      destination: destination,
-    );
+  async connect(): Promise<void> {
+    this.device = await navigator.bluetooth.requestDevice({
+      filters: [{ name: "NavStick" }],
+      optionalServices: [SERVICE_UUID],
+    });
 
-    // 2. 100ms周期でナビゲーションループ開始
-    _navigationTimer = Timer.periodic(
-      Duration(milliseconds: 100),
-      (_) => _navigationTick(),
-    );
+    const server = await this.device.gatt!.connect();
+    const service = await server.getPrimaryService(SERVICE_UUID);
+    this.vibrationChar = await service.getCharacteristic(CHAR_VIBRATION_UUID);
+
+    // ステータス通知の購読
+    const statusChar = await service.getCharacteristic(CHAR_STATUS_UUID);
+    await statusChar.startNotifications();
+    statusChar.addEventListener("characteristicvaluechanged", (event) => {
+      const value = (event.target as BluetoothRemoteGATTCharacteristic).value!;
+      const battery = value.getUint8(0);
+      const state = value.getUint8(1);
+      console.log(`Battery: ${battery}%, State: ${state}`);
+    });
   }
 
-  /// ナビゲーションティック（100ms毎）
-  void _navigationTick() {
-    // GPS + Dead Reckoning で現在位置推定
-    final position = _locationService.getFilteredPosition();
-    final drPosition = _drService.estimate(position);
+  async sendVibrationCommand(left: number, right: number, patternId: number): Promise<void> {
+    if (!this.vibrationChar) return;
+    const data = new Uint8Array([left, right, patternId]);
+    await this.vibrationChar.writeValueWithoutResponse(data);
+  }
+
+  async stop(): Promise<void> {
+    await this.sendVibrationCommand(0, 0, 0xff);
+    this.device?.gatt?.disconnect();
+  }
+}
+```
+
+**NavigationEngine（中核クラス）**
+
+```typescript
+import { GeoMath, LatLng } from "../utils/geoMath";
+import { BleService } from "./bleService";
+import { VibrationPatternService, TurnDirection } from "./vibrationPatternService";
+import { LocationService } from "./locationService";
+import { RouteService } from "./routeService";
+
+export class NavigationEngine {
+  private routePolyline: LatLng[] = [];
+  private currentSegmentIndex = 0;
+  private intervalId: number | null = null;
+
+  constructor(
+    private locationService: LocationService,
+    private routeService: RouteService,
+    private vibrationService: VibrationPatternService,
+    private bleService: BleService,
+  ) {}
+
+  async startNavigation(destination: string): Promise<void> {
+    const origin = await this.locationService.getCurrentPosition();
+    this.routePolyline = await this.routeService.getRoute(origin, destination);
+
+    // 100ms周期でナビゲーションループ開始
+    this.intervalId = window.setInterval(() => this.navigationTick(), 100);
+  }
+
+  private navigationTick(): void {
+    const position = this.locationService.getFilteredPosition();
 
     // Cross-track distance計算
-    final deviation = GeoMath.crossTrackDistance(
-      point: drPosition,
-      lineStart: _routePolyline[_currentSegmentIndex],
-      lineEnd: _routePolyline[_currentSegmentIndex + 1],
+    const deviation = GeoMath.crossTrackDistance(
+      position,
+      this.routePolyline[this.currentSegmentIndex],
+      this.routePolyline[this.currentSegmentIndex + 1],
     );
 
-    // セグメント進行判定
-    _updateSegmentIndex(drPosition);
-
-    // 曲がり角までの距離
-    final distanceToTurn = _distanceToNextTurn();
+    this.updateSegmentIndex(position);
+    const distanceToTurn = this.distanceToNextTurn();
 
     // 振動パターン決定
-    final command = _vibrationService.determine(
-      deviation: deviation,
-      distanceToTurn: distanceToTurn,
-      turnDirection: _nextTurnDirection(),
-      isArrived: _isNearDestination(drPosition),
-    );
+    const command = this.vibrationService.determine({
+      deviation,
+      distanceToTurn,
+      turnDirection: this.nextTurnDirection(),
+      isArrived: this.isNearDestination(position),
+    });
 
     // BLEで送信
-    _bleService.sendVibrationCommand(command);
+    this.bleService.sendVibrationCommand(command.left, command.right, command.patternId);
+  }
+
+  stopNavigation(): void {
+    if (this.intervalId !== null) {
+      clearInterval(this.intervalId);
+      this.intervalId = null;
+    }
+    this.bleService.stop();
+  }
+
+  private updateSegmentIndex(position: LatLng): void {
+    if (this.currentSegmentIndex >= this.routePolyline.length - 2) return;
+    const along = GeoMath.alongTrackDistance(
+      position,
+      this.routePolyline[this.currentSegmentIndex],
+      this.routePolyline[this.currentSegmentIndex + 1],
+    );
+    const segLen = GeoMath.haversineDistance(
+      this.routePolyline[this.currentSegmentIndex],
+      this.routePolyline[this.currentSegmentIndex + 1],
+    );
+    if (along > segLen) this.currentSegmentIndex++;
+  }
+
+  private distanceToNextTurn(): number {
+    // 簡易実装: 次のセグメント端までの距離
+    const pos = this.locationService.getFilteredPosition();
+    return GeoMath.haversineDistance(pos, this.routePolyline[this.currentSegmentIndex + 1]);
+  }
+
+  private nextTurnDirection(): TurnDirection | null {
+    if (this.currentSegmentIndex >= this.routePolyline.length - 2) return null;
+    const bearing1 = GeoMath.bearing(
+      this.routePolyline[this.currentSegmentIndex],
+      this.routePolyline[this.currentSegmentIndex + 1],
+    );
+    const bearing2 = GeoMath.bearing(
+      this.routePolyline[this.currentSegmentIndex + 1],
+      this.routePolyline[this.currentSegmentIndex + 2],
+    );
+    const diff = bearing2 - bearing1;
+    if (Math.abs(diff) < 0.3) return null; // 直進
+    return diff > 0 ? "right" : "left";
+  }
+
+  private isNearDestination(position: LatLng): boolean {
+    const dest = this.routePolyline[this.routePolyline.length - 1];
+    return GeoMath.haversineDistance(position, dest) < 5.0;
   }
 }
 ```
 
 **GeoMath（地理計算ユーティリティ）**
 
-```dart
-class GeoMath {
-  static const double earthRadius = 6371000; // メートル
+```typescript
+export interface LatLng {
+  latitude: number;
+  longitude: number;
+}
 
-  /// Haversine公式による2点間距離
-  static double haversineDistance(LatLng a, LatLng b) {
-    final dLat = _toRad(b.latitude - a.latitude);
-    final dLon = _toRad(b.longitude - a.longitude);
-    final lat1 = _toRad(a.latitude);
-    final lat2 = _toRad(b.latitude);
+export class GeoMath {
+  static readonly EARTH_RADIUS = 6371000; // メートル
 
-    final h = sin(dLat / 2) * sin(dLat / 2) +
-              cos(lat1) * cos(lat2) * sin(dLon / 2) * sin(dLon / 2);
-    final c = 2 * atan2(sqrt(h), sqrt(1 - h));
-    return earthRadius * c;
+  static haversineDistance(a: LatLng, b: LatLng): number {
+    const dLat = this.toRad(b.latitude - a.latitude);
+    const dLon = this.toRad(b.longitude - a.longitude);
+    const lat1 = this.toRad(a.latitude);
+    const lat2 = this.toRad(b.latitude);
+
+    const h =
+      Math.sin(dLat / 2) ** 2 +
+      Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
+    const c = 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+    return this.EARTH_RADIUS * c;
   }
 
-  /// Cross-track distance（ルートからの横方向ズレ）
-  /// 正の値 = ルートの左側、負の値 = ルートの右側
-  static double crossTrackDistance({
-    required LatLng point,
-    required LatLng lineStart,
-    required LatLng lineEnd,
-  }) {
-    final distAP = haversineDistance(lineStart, point) / earthRadius;
-    final bearingAP = _bearing(lineStart, point);
-    final bearingAB = _bearing(lineStart, lineEnd);
-
-    return asin(sin(distAP) * sin(bearingAP - bearingAB)) * earthRadius;
+  /** 正の値 = ルートの左側、負の値 = ルートの右側 */
+  static crossTrackDistance(point: LatLng, lineStart: LatLng, lineEnd: LatLng): number {
+    const distAP = this.haversineDistance(lineStart, point) / this.EARTH_RADIUS;
+    const bearingAP = this.bearing(lineStart, point);
+    const bearingAB = this.bearing(lineStart, lineEnd);
+    return Math.asin(Math.sin(distAP) * Math.sin(bearingAP - bearingAB)) * this.EARTH_RADIUS;
   }
 
-  /// Along-track distance（ルート上の進行距離）
-  static double alongTrackDistance({
-    required LatLng point,
-    required LatLng lineStart,
-    required LatLng lineEnd,
-  }) {
-    final distAP = haversineDistance(lineStart, point) / earthRadius;
-    final xtd = crossTrackDistance(
-      point: point, lineStart: lineStart, lineEnd: lineEnd,
-    ) / earthRadius;
-    return acos(cos(distAP) / cos(xtd)) * earthRadius;
+  static alongTrackDistance(point: LatLng, lineStart: LatLng, lineEnd: LatLng): number {
+    const distAP = this.haversineDistance(lineStart, point) / this.EARTH_RADIUS;
+    const xtd = this.crossTrackDistance(point, lineStart, lineEnd) / this.EARTH_RADIUS;
+    return Math.acos(Math.cos(distAP) / Math.cos(xtd)) * this.EARTH_RADIUS;
   }
 
-  static double _bearing(LatLng from, LatLng to) {
-    final dLon = _toRad(to.longitude - from.longitude);
-    final lat1 = _toRad(from.latitude);
-    final lat2 = _toRad(to.latitude);
-    final y = sin(dLon) * cos(lat2);
-    final x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon);
-    return atan2(y, x);
+  static bearing(from: LatLng, to: LatLng): number {
+    const dLon = this.toRad(to.longitude - from.longitude);
+    const lat1 = this.toRad(from.latitude);
+    const lat2 = this.toRad(to.latitude);
+    const y = Math.sin(dLon) * Math.cos(lat2);
+    const x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon);
+    return Math.atan2(y, x);
   }
 
-  static double _toRad(double deg) => deg * pi / 180;
+  private static toRad(deg: number): number {
+    return (deg * Math.PI) / 180;
+  }
 }
 ```
 
 **KalmanFilter（GPS精度補正）**
 
-```dart
+```typescript
+import { LatLng } from "./geoMath";
+
 class KalmanFilter1D {
-  double _estimate;
-  double _errorEstimate;
-  final double _processNoise;
-  final double _measurementNoise;
+  private estimate: number;
+  private errorEstimate: number;
 
-  KalmanFilter1D({
-    required double initialEstimate,
-    double errorEstimate = 1.0,
-    double processNoise = 0.01,
-    double measurementNoise = 3.0,
-  })  : _estimate = initialEstimate,
-        _errorEstimate = errorEstimate,
-        _processNoise = processNoise,
-        _measurementNoise = measurementNoise;
+  constructor(
+    initialEstimate: number,
+    errorEstimate = 1.0,
+    private processNoise = 0.01,
+    private measurementNoise = 3.0,
+  ) {
+    this.estimate = initialEstimate;
+    this.errorEstimate = errorEstimate;
+  }
 
-  double update(double measurement) {
-    _errorEstimate += _processNoise;
-    final kalmanGain = _errorEstimate / (_errorEstimate + _measurementNoise);
-    _estimate = _estimate + kalmanGain * (measurement - _estimate);
-    _errorEstimate = (1 - kalmanGain) * _errorEstimate;
-    return _estimate;
+  update(measurement: number): number {
+    this.errorEstimate += this.processNoise;
+    const kalmanGain = this.errorEstimate / (this.errorEstimate + this.measurementNoise);
+    this.estimate += kalmanGain * (measurement - this.estimate);
+    this.errorEstimate = (1 - kalmanGain) * this.errorEstimate;
+    return this.estimate;
   }
 }
 
-class LocationKalmanFilter {
-  final KalmanFilter1D _latFilter;
-  final KalmanFilter1D _lngFilter;
+export class LocationKalmanFilter {
+  private latFilter: KalmanFilter1D;
+  private lngFilter: KalmanFilter1D;
 
-  LocationKalmanFilter()
-      : _latFilter = KalmanFilter1D(
-          initialEstimate: 0,
-          measurementNoise: 3.0,
-        ),
-        _lngFilter = KalmanFilter1D(
-          initialEstimate: 0,
-          measurementNoise: 3.0,
-        );
+  constructor() {
+    this.latFilter = new KalmanFilter1D(0, 1.0, 0.01, 3.0);
+    this.lngFilter = new KalmanFilter1D(0, 1.0, 0.01, 3.0);
+  }
 
-  LatLng filter(LatLng raw) {
-    return LatLng(
-      _latFilter.update(raw.latitude),
-      _lngFilter.update(raw.longitude),
-    );
+  filter(raw: LatLng): LatLng {
+    return {
+      latitude: this.latFilter.update(raw.latitude),
+      longitude: this.lngFilter.update(raw.longitude),
+    };
   }
 }
 ```
@@ -512,96 +588,103 @@ class LocationKalmanFilter {
 
 #### 振動パターン決定ロジック
 
-```dart
-class VibrationPatternService {
-  // 閾値定数
-  static const double thresholdSmall = 1.5;  // メートル: 軽微なズレ
-  static const double thresholdLarge = 5.0;  // メートル: 大幅ズレ
-  static const double turnApproachDist = 10.0; // メートル: 曲がり角接近通知
-  static const double arrivalDist = 5.0;     // メートル: 到着判定
+```typescript
+export type TurnDirection = "left" | "right";
 
-  // 振動強度定数
-  static const int intensityWeak = 40;
-  static const int intensityMedium = 100;
-  static const int intensityStrong = 200;
-  static const int intensityMax = 255;
+export interface VibrationCommand {
+  left: number;   // 0-255
+  right: number;  // 0-255
+  patternId: number;
+}
 
-  VibrationCommand determine({
-    required double deviation,      // 正=左ズレ, 負=右ズレ
-    required double distanceToTurn,
-    required TurnDirection? turnDirection,
-    required bool isArrived,
-  }) {
+// 閾値定数
+const THRESHOLD_SMALL = 1.5;   // メートル: 軽微なズレ
+const THRESHOLD_LARGE = 5.0;   // メートル: 大幅ズレ
+const TURN_APPROACH_DIST = 10.0; // メートル: 曲がり角接近通知
+const ARRIVAL_DIST = 5.0;      // メートル: 到着判定
+
+// 振動強度定数
+const INTENSITY_WEAK = 40;
+const INTENSITY_MEDIUM = 100;
+const INTENSITY_STRONG = 200;
+const INTENSITY_MAX = 255;
+
+export class VibrationPatternService {
+  determine(params: {
+    deviation: number;          // 正=左ズレ, 負=右ズレ
+    distanceToTurn: number;
+    turnDirection: TurnDirection | null;
+    isArrived: boolean;
+  }): VibrationCommand {
+    const { deviation, distanceToTurn, turnDirection, isArrived } = params;
+
     // 到着判定
     if (isArrived) {
-      return VibrationCommand(left: intensityMax, right: intensityMax, patternId: 0x01);
+      return { left: INTENSITY_MAX, right: INTENSITY_MAX, patternId: 0x01 };
     }
 
-    final absDeviation = deviation.abs();
+    const absDeviation = Math.abs(deviation);
 
     // 大幅ズレ（5m超）: 左右両方強振動で警告
-    if (absDeviation > thresholdLarge) {
-      return VibrationCommand(left: intensityMax, right: intensityMax, patternId: 0x00);
+    if (absDeviation > THRESHOLD_LARGE) {
+      return { left: INTENSITY_MAX, right: INTENSITY_MAX, patternId: 0x00 };
     }
 
-    int leftIntensity;
-    int rightIntensity;
+    let leftIntensity: number;
+    let rightIntensity: number;
 
-    if (absDeviation <= thresholdSmall) {
+    if (absDeviation <= THRESHOLD_SMALL) {
       // ルート上: 左右均等の軽いリズム
-      leftIntensity = intensityMedium;
-      rightIntensity = intensityMedium;
+      leftIntensity = INTENSITY_MEDIUM;
+      rightIntensity = INTENSITY_MEDIUM;
     } else if (deviation > 0) {
       // 左にズレた → 右モーター強く（「右に戻れ」）
-      final ratio = (absDeviation - thresholdSmall) / (thresholdLarge - thresholdSmall);
-      leftIntensity = intensityWeak;
-      rightIntensity = intensityMedium + ((intensityStrong - intensityMedium) * ratio).toInt();
+      const ratio = (absDeviation - THRESHOLD_SMALL) / (THRESHOLD_LARGE - THRESHOLD_SMALL);
+      leftIntensity = INTENSITY_WEAK;
+      rightIntensity = INTENSITY_MEDIUM + Math.floor((INTENSITY_STRONG - INTENSITY_MEDIUM) * ratio);
     } else {
       // 右にズレた → 左モーター強く（「左に戻れ」）
-      final ratio = (absDeviation - thresholdSmall) / (thresholdLarge - thresholdSmall);
-      leftIntensity = intensityMedium + ((intensityStrong - intensityMedium) * ratio).toInt();
-      rightIntensity = intensityWeak;
+      const ratio = (absDeviation - THRESHOLD_SMALL) / (THRESHOLD_LARGE - THRESHOLD_SMALL);
+      leftIntensity = INTENSITY_MEDIUM + Math.floor((INTENSITY_STRONG - INTENSITY_MEDIUM) * ratio);
+      rightIntensity = INTENSITY_WEAK;
     }
 
     // 曲がり角接近時: 曲がる側を強調
-    if (distanceToTurn < turnApproachDist && turnDirection != null) {
-      final urgency = 1.0 - (distanceToTurn / turnApproachDist);
-      if (turnDirection == TurnDirection.left) {
-        leftIntensity = (leftIntensity + (intensityStrong * urgency)).toInt().clamp(0, 255);
+    if (distanceToTurn < TURN_APPROACH_DIST && turnDirection) {
+      const urgency = 1.0 - distanceToTurn / TURN_APPROACH_DIST;
+      if (turnDirection === "left") {
+        leftIntensity = Math.min(255, Math.floor(leftIntensity + INTENSITY_STRONG * urgency));
       } else {
-        rightIntensity = (rightIntensity + (intensityStrong * urgency)).toInt().clamp(0, 255);
+        rightIntensity = Math.min(255, Math.floor(rightIntensity + INTENSITY_STRONG * urgency));
       }
     }
 
-    return VibrationCommand(
-      left: leftIntensity.clamp(0, 255),
-      right: rightIntensity.clamp(0, 255),
+    return {
+      left: Math.max(0, Math.min(255, leftIntensity)),
+      right: Math.max(0, Math.min(255, rightIntensity)),
       patternId: 0x00,
-    );
+    };
   }
 }
 ```
 
 #### リズム制御
 
-```dart
-class RhythmController {
-  int _rhythmIntervalMs = 600; // 通常リズム間隔
+```typescript
+export class RhythmController {
+  private rhythmIntervalMs = 600;
 
-  /// 曲がり角接近時にリズムを速くする
-  void updateRhythm({required double distanceToTurn}) {
+  updateRhythm(distanceToTurn: number): void {
     if (distanceToTurn < 10.0) {
-      // 10m→600ms、0m→200ms にリニア補間
-      _rhythmIntervalMs = (200 + (400 * distanceToTurn / 10.0)).toInt();
+      this.rhythmIntervalMs = Math.floor(200 + (400 * distanceToTurn) / 10.0);
     } else {
-      _rhythmIntervalMs = 600;
+      this.rhythmIntervalMs = 600;
     }
   }
 
-  /// リズムのON/OFFを判定（100ms tickで呼び出し）
-  bool shouldVibrate(int tickCount) {
-    final periodTicks = _rhythmIntervalMs ~/ 100;
-    final onTicks = (periodTicks * 0.4).toInt(); // 40%がON
+  shouldVibrate(tickCount: number): boolean {
+    const periodTicks = Math.floor(this.rhythmIntervalMs / 100);
+    const onTicks = Math.floor(periodTicks * 0.4);
     return (tickCount % periodTicks) < onTicks;
   }
 }
@@ -643,8 +726,8 @@ Service: NavStick Navigation Service
 ### 通信タイミング
 
 ```
-アプリ → デバイス: 振動コマンド  100ms周期（Write Without Response）
-デバイス → アプリ: ステータス    5000ms周期（Notify）
+ブラウザ → デバイス: 振動コマンド  100ms周期（Write Without Response）
+デバイス → ブラウザ: ステータス    5000ms周期（Notify）
 接続パラメータ:
   Connection Interval: 15ms (min) - 30ms (max)
   Slave Latency: 0
@@ -659,19 +742,20 @@ Service: NavStick Navigation Service
 **期間: ハッカソン当日（1日）**
 
 - ESP32 + ERMモーター2個の振動制御
-- BLE接続（スマホ→デバイス）
+- Web Bluetooth API でBLE接続（ブラウザ→デバイス）
 - Google Maps Directions APIでルート取得
-- GPSベースのCross-track distance計算
+- Geolocation APIベースのCross-track distance計算
 - 振動パターン6種の実装
-- 基本的な音声入力で目的地設定
-- デモ用の簡易UI
+- Web Speech APIで音声入力
+- デモ用の簡易UI（React）
 
 ### Phase 1 — 精度向上（ハッカソン後 1-2週間）
 - カルマンフィルタによるGPS精度向上
-- Dead Reckoning（加速度+コンパス）実装
+- Dead Reckoning（DeviceMotion + DeviceOrientation）実装
 - OSM歩道データによるマップマッチング
 - 安全側ルーティング（建物寄り誘導ライン算出）
 - バッテリー残量のBLE通知
+- PWA化（オフライン対応・ホーム画面追加）
 
 ### Phase 2 — 障害物検知（1-2ヶ月）
 - VL53L1X ToFセンサー搭載（検知距離4m）
@@ -682,7 +766,7 @@ Service: NavStick Navigation Service
 - PCB基板設計（専用基板）
 - 防水ケース設計（IP54以上）
 - バッテリー最適化（低消費電力モード）
-- iOS/Android両対応テスト
+- ネイティブアプリ化検討（React Native / Flutter）
 - ユーザーテスト（視覚障害者による実地評価）
 - 量産コスト最適化（目標2万円以下）
 
@@ -696,10 +780,10 @@ Service: NavStick Navigation Service
 |------|---------|-------|-------|
 | 10:00-10:30 | キックオフ | 役割分担、環境構築確認 | 開発環境Ready |
 | 10:30-12:00 | HW基盤 | ESP32+モーター配線、PWM動作確認 | モーター振動OK |
-| 10:30-12:00 | SW基盤 | Flutterプロジェクト作成、BLE接続実装 | BLE接続OK |
+| 10:30-12:00 | SW基盤 | Vite+React+TSプロジェクト作成、Web Bluetooth接続実装 | BLE接続OK |
 | 10:30-12:00 | API基盤 | Directions API呼び出し、ポリライン取得 | ルート取得OK |
 | 12:00-13:00 | 昼食 | — | — |
-| 13:00-14:30 | BLE結合 | スマホ→ESP32 振動コマンド送受信 | BLE振動制御OK |
+| 13:00-14:30 | BLE結合 | ブラウザ→ESP32 振動コマンド送受信 | BLE振動制御OK |
 | 13:00-14:30 | ナビエンジン | Cross-track distance計算実装 | ズレ計算OK |
 | 14:30-16:00 | 統合 | ナビエンジン+振動パターン+BLE送信を結合 | 仮想点字ブロック動作 |
 | 16:00-17:00 | テスト | 屋外歩行テスト、閾値チューニング | パラメータ調整済み |
@@ -708,8 +792,8 @@ Service: NavStick Navigation Service
 
 ### マイルストーン確認ポイント
 
-1. **12:00**: ESP32のPWMでモーターが回る / BLE接続が確立する / APIからルートJSON取得
-2. **14:30**: スマホからBLE経由でモーター強度をリアルタイム制御できる
+1. **12:00**: ESP32のPWMでモーターが回る / Web Bluetooth接続が確立する / APIからルートJSON取得
+2. **14:30**: ブラウザからBLE経由でモーター強度をリアルタイム制御できる
 3. **16:00**: 実際に歩いてルートからズレると振動が変化する（仮想点字ブロック動作）
 4. **17:30**: 目的地を入力→ナビ開始→歩行→到着 のフルフロー動作
 
@@ -717,11 +801,12 @@ Service: NavStick Navigation Service
 
 | リスク | 対応 |
 |--------|------|
-| BLE接続が不安定 | flutter_blue_plusのreconnect実装 + タイムアウト延長 |
+| Web Bluetooth非対応ブラウザ | Chrome必須。Safari/Firefoxは非対応 |
+| HTTPS必須（localhost除く） | 開発時はlocalhost、デモ時はngrok or Vercelデプロイ |
 | GPS精度が悪い（屋内） | テストは屋外で実施。屋内デモはモック位置で代替 |
 | モーターの振動が弱い | PWM dutycycle調整 |
 | Directions APIの制限 | 無料枠で十分（デモ数回） |
-| Flutter BLEがiOSで動かない | Androidを優先 |
+| DeviceMotion権限（iOS） | iOS Safariは別途許可ダイアログが必要 |
 
 ---
 
@@ -739,6 +824,7 @@ Service: NavStick Navigation Service
 | ブレッドボード・配線 | ¥500 |
 | **ハードウェア小計** | **¥3,150** |
 | Google Maps API（無料枠内） | ¥0 |
+| Vercelデプロイ（無料枠） | ¥0 |
 | **MVP合計** | **約¥3,150** |
 
 ### 量産時コスト試算
@@ -795,24 +881,48 @@ hukui-Hackson/
 │   │   └── patterns.h             # 振動パターン定義
 │   └── platformio.ini             # PlatformIO設定（代替IDE用）
 │
-├── app/                           # Flutterアプリ
-│   ├── android/
-│   ├── ios/
-│   ├── lib/
-│   │   ├── main.dart
-│   │   ├── app.dart
+├── web/                           # Webアプリ（TypeScript + React）
+│   ├── index.html
+│   ├── vite.config.ts
+│   ├── tsconfig.json
+│   ├── package.json
+│   ├── src/
+│   │   ├── main.tsx
+│   │   ├── App.tsx
 │   │   ├── config/
-│   │   │   ├── constants.dart
-│   │   │   └── api_keys.dart      # ※.gitignore対象
+│   │   │   ├── constants.ts
+│   │   │   └── apiKeys.ts        # ※.gitignore対象
 │   │   ├── models/
+│   │   │   ├── routePoint.ts
+│   │   │   ├── navigationState.ts
+│   │   │   └── vibrationCommand.ts
 │   │   ├── services/
-│   │   ├── providers/
-│   │   ├── screens/
-│   │   ├── widgets/
+│   │   │   ├── bleService.ts
+│   │   │   ├── locationService.ts
+│   │   │   ├── routeService.ts
+│   │   │   ├── navigationEngine.ts
+│   │   │   ├── vibrationPatternService.ts
+│   │   │   ├── deadReckoningService.ts
+│   │   │   └── mapMatchingService.ts
+│   │   ├── stores/
+│   │   │   ├── navigationStore.ts
+│   │   │   ├── bleStore.ts
+│   │   │   └── destinationStore.ts
+│   │   ├── pages/
+│   │   │   ├── HomePage.tsx
+│   │   │   ├── NavigationPage.tsx
+│   │   │   └── SettingsPage.tsx
+│   │   ├── components/
+│   │   │   ├── VoiceInputButton.tsx
+│   │   │   ├── ConnectionStatus.tsx
+│   │   │   ├── DeviationIndicator.tsx
+│   │   │   └── RouteMap.tsx
 │   │   └── utils/
-│   ├── test/
-│   ├── pubspec.yaml
-│   └── .env.example
+│   │       ├── geoMath.ts
+│   │       ├── kalmanFilter.ts
+│   │       └── polylineDecoder.ts
+│   └── public/
+│       └── favicon.ico
 │
 ├── hardware/                      # ハードウェア関連
 │   ├── schematic/                 # 回路図
